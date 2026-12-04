@@ -10,7 +10,8 @@ across headphones of any brand, and firmware checks with an update assistant.
 ![Platform](https://img.shields.io/badge/platform-macOS%2014.2%2B-black)
 ![Language](https://img.shields.io/badge/language-Rust%202024-orange)
 ![UI](https://img.shields.io/badge/UI-egui%200.38-blue)
-![Version](https://img.shields.io/badge/version-0.1.0-lightgrey)
+![Version](https://img.shields.io/badge/version-1.0.0-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-green)
 
 ---
 
@@ -266,7 +267,7 @@ podboost/
 
 ## License
 
-No license has been chosen yet, so all rights are reserved by the author.
+Released under the [MIT License](LICENSE).
 
 ---
 

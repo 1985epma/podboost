@@ -13,10 +13,29 @@ across headphones of any brand, and firmware checks with an update assistant.
 ![Version](https://img.shields.io/badge/version-1.0.0-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/screenshots/overview.png" width="260" alt="Battery rings, noise control and audio output"><br><sub><b>Battery, noise control, output</b></sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/share-audio.png" width="260" alt="Share Audio with AirPods and JBL headphones selected"><br><sub><b>Share Audio, any brand</b></sub></td>
+    <td align="center" width="33%"><img src="docs/screenshots/genre-studio.png" width="260" alt="Genre Studio with Metal presets"><br><sub><b>Genre Studio</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/screenshots/equalizer.png" width="260" alt="10-band equalizer with boost"><br><sub><b>10-band EQ and boost</b></sub></td>
+    <td align="center"><img src="docs/screenshots/firmware.png" width="260" alt="Firmware card with update assistant"><br><sub><b>Firmware and update assistant</b></sub></td>
+    <td></td>
+  </tr>
+</table>
+
+<sub>Screenshots use demo data (fictional devices). Regenerate them with
+<code>--screenshots</code>, see <a href="#diagnostics">Diagnostics</a>.</sub>
+
 ---
 
 ## Contents
 
+- [Screenshots](#screenshots)
 - [Features](#features)
 - [Requirements](#requirements)
 - [Install](#install)
@@ -226,6 +245,13 @@ open -W --stdout /dev/stdout dist/PodBoost.app --args --fw-test     # installed 
 open -W --stdout /dev/stdout dist/PodBoost.app --args --share-test  # create and remove a shared output
 ```
 
+README screenshots come from a demo mode with fictional devices: it touches no
+Bluetooth or audio settings, scrolls to each card, saves a PNG per card and quits:
+
+```bash
+open -W -n dist/PodBoost.app --args --screenshots "$PWD/docs/screenshots"
+```
+
 Unit tests (firmware version comparison and Apple page parsing):
 
 ```bash
@@ -291,6 +317,7 @@ podboost/
 ├── build-app.sh        # builds and signs dist/PodBoost.app
 ├── scripts/release.sh  # publishes a new version (GitHub + Homebrew)
 ├── Info.plist          # bundle ID, minimum macOS, permission prompts
+├── docs/screenshots/   # README images (made with --screenshots)
 └── src/
     ├── main.rs         # app state, background jobs and the cards
     ├── ui_kit.rs       # theme and widgets (rings, segmented control, tiles…)
@@ -298,6 +325,7 @@ podboost/
     ├── coreaudio.rs    # outputs, volume, process tap, multi-output device
     ├── eq.rs           # DSP, presets, Genre Studio and the tap → output bridge
     ├── firmware.rs     # firmware versions, Apple's list, keep-awake helper
+    ├── demo.rs         # demo data and the --screenshots tour
     └── settings.rs     # preferences on disk
 ```
 

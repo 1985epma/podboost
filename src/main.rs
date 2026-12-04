@@ -4,6 +4,7 @@
 
 mod bluetooth;
 mod coreaudio;
+mod demo;
 mod eq;
 mod firmware;
 mod settings;
@@ -108,15 +109,51 @@ struct PodBoostApp {
     eq_params: Arc<EqParams>,
     eq: Option<EqEngine>,
     eq_error: Option<String>,
+
+    /// Demo mode (README screenshots): fictional data, no system calls.
+    demo: bool,
+    shots: Option<demo::Shots>,
 }
 
 impl PodBoostApp {
     fn new() -> Self {
-        let settings = Settings::load();
+        let mut app = Self::base(Settings::load());
+        // A shared output left behind by a crash would keep the audio routed.
+        for id in coreaudio::devices_with_uid_prefix(SHARE_UID_PREFIX) {
+            coreaudio::destroy_aggregate(id);
+        }
+        app.refresh();
+        if app.settings.eq_enabled {
+            app.start_eq();
+        }
+        app
+    }
+
+    /// Demo mode that saves one screenshot per card into `dir`, then quits.
+    fn new_demo(dir: std::path::PathBuf) -> Self {
+        let mut app = Self::base(demo::settings());
+        app.demo = true;
+        app.shots = Some(demo::Shots::new(dir));
+        app.pods = demo::pods();
+        app.outputs = demo::outputs();
+        app.default_out = 1;
+        app.volume = Some(0.62);
+        app.peers = demo::peers();
+        app.share_pick = demo::share_pick();
+        app.share_pick_init = true;
+        *app.fw_latest.lock().unwrap() = Some(Ok(demo::firmware_list()));
+        app.fw_checked = Some(Instant::now());
+        app.last_refresh = Some(Instant::now());
+        app.last_profiler = Some(Instant::now());
+        app
+    }
+
+    /// The app state with no system calls made yet.
+    fn base(settings: Settings) -> Self {
         let eq_params = Arc::new(EqParams::new());
         eq_params.set(&settings.gains, settings.boost);
         let (jobs_tx, jobs_rx) = channel();
-        let mut app = Self {
+        Self {
             settings,
             settings_dirty: None,
             bt_on: true,
@@ -150,16 +187,42 @@ impl PodBoostApp {
             eq_params,
             eq: None,
             eq_error: None,
-        };
-        // A shared output left behind by a crash would keep the audio routed.
-        for id in coreaudio::devices_with_uid_prefix(SHARE_UID_PREFIX) {
-            coreaudio::destroy_aggregate(id);
+            demo: false,
+            shots: None,
         }
-        app.refresh();
-        if app.settings.eq_enabled {
-            app.start_eq();
+    }
+
+    /// Is the equalizer running (or shown as running in demo mode)?
+    fn eq_on(&self) -> bool {
+        self.eq.is_some() || (self.demo && self.settings.eq_enabled)
+    }
+
+    /// In demo mode, scrolls the card that starts at `top` into view when the
+    /// screenshot tour asks for it.
+    fn scroll_mark(&self, ui: &mut egui::Ui, card: &str, top: f32) {
+        if self.shots.as_ref().and_then(|s| s.scroll_target()) == Some(card) {
+            let r = ui.min_rect();
+            let rect = egui::Rect::from_x_y_ranges(r.x_range(), top..=r.bottom());
+            ui.scroll_to_rect_animation(rect, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
         }
-        app
+    }
+
+    /// Demo mode: drives the screenshot tour instead of touching the system.
+    fn demo_logic(&mut self, ctx: &egui::Context) {
+        self.update_title(ctx);
+        let Some(shots) = &mut self.shots else { return };
+        ctx.request_repaint();
+        match shots.step() {
+            demo::Step::Wait => {}
+            demo::Step::Capture(slot) => {
+                let c = ctx.clone();
+                ctx.request_screenshot(move |image| {
+                    *slot.lock().unwrap() = Some(image);
+                    c.request_repaint();
+                });
+            }
+            demo::Step::Finished => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+        }
     }
 
     fn selected_pod(&self) -> Option<&Pod> {
@@ -172,6 +235,9 @@ impl PodBoostApp {
     }
 
     fn refresh(&mut self) {
+        if self.demo {
+            return;
+        }
         self.bt_on = bluetooth::bluetooth_powered();
         let profiler = self.profiler.lock().unwrap().clone();
         self.pods = bluetooth::list_pods(&profiler);
@@ -473,6 +539,10 @@ fn notify(title: &str, body: &str) {
 
 impl eframe::App for PodBoostApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.demo {
+            self.demo_logic(ctx);
+            return;
+        }
         ctx.request_repaint_after(REFRESH_EVERY);
         self.handle_jobs();
         let fresh = self.profiler_fresh.swap(false, Ordering::SeqCst);
@@ -495,7 +565,7 @@ impl eframe::App for PodBoostApp {
             && self.default_out != 0
         {
             self.start_eq();
-            if self.eq.is_none() {
+            if !self.eq_on() {
                 self.settings.eq_enabled = false;
             }
         }
@@ -514,13 +584,23 @@ impl eframe::App for PodBoostApp {
                 self.header(ui, &ctx);
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 12.0;
+                    let top = ui.cursor().top();
                     self.device_card(ui, &ctx);
+                    self.scroll_mark(ui, "device", top);
                     self.noise_card(ui);
                     self.output_card(ui);
+                    let top = ui.cursor().top();
                     self.share_card(ui, &ctx);
+                    self.scroll_mark(ui, "share", top);
+                    let top = ui.cursor().top();
                     self.genre_card(ui);
+                    self.scroll_mark(ui, "genre", top);
+                    let top = ui.cursor().top();
                     self.eq_card(ui);
+                    self.scroll_mark(ui, "eq", top);
+                    let top = ui.cursor().top();
                     self.firmware_card(ui, &ctx);
+                    self.scroll_mark(ui, "firmware", top);
                     self.alerts_card(ui);
                 });
             });
@@ -528,6 +608,9 @@ impl eframe::App for PodBoostApp {
     }
 
     fn on_exit(&mut self) {
+        if self.demo {
+            return;
+        }
         self.stop_share();
         self.fw_watch = None;
         self.eq = None;
@@ -775,7 +858,7 @@ impl PodBoostApp {
                 kit::muted(ui, "Pick a preset to apply its curve and see the expert tip.");
             }
 
-            if self.eq.is_none() {
+            if !self.eq_on() {
                 ui.horizontal(|ui| {
                     if kit::pill_button_color(ui, "Turn on equalizer", c1).clicked() {
                         enable = true;
@@ -801,7 +884,7 @@ impl PodBoostApp {
         let mut toggle_to = None;
         let mut changed = false;
         kit::card(ui, |ui| {
-            let mut on = self.eq.is_some();
+            let mut on = self.eq_on();
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -1286,6 +1369,29 @@ fn main() -> eframe::Result {
             Err(e) => println!("EQ failed: {e}"),
         }
         return Ok(());
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--screenshots") {
+        let dir = std::path::PathBuf::from(args.get(i + 1).map(String::as_str).unwrap_or("docs/screenshots"));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            eprintln!("couldn't create {}: {e}", dir.display());
+            return Ok(());
+        }
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("PodBoost")
+                .with_inner_size([440.0, 760.0])
+                .with_resizable(false)
+                .with_mouse_passthrough(true)
+                .with_fullsize_content_view(true)
+                .with_title_shown(false)
+                .with_titlebar_shown(false),
+            ..Default::default()
+        };
+        return eframe::run_native("PodBoost", options, Box::new(move |cc| {
+            kit::install(&cc.egui_ctx);
+            Ok(Box::new(PodBoostApp::new_demo(dir)))
+        }));
     }
     if std::env::args().any(|a| a == "--fw-test") {
         firmware_test();

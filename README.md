@@ -27,6 +27,7 @@ across headphones of any brand, and firmware checks with an update assistant.
 - [Privacy](#privacy)
 - [Limitations](#limitations)
 - [Troubleshooting](#troubleshooting)
+- [Releasing](#releasing)
 - [Project layout](#project-layout)
 
 ## Features
@@ -267,12 +268,28 @@ cargo test
 | Firmware says "Couldn't check" | Check the internet connection and tap **Check now** |
 | Permissions got stuck | Reset them, then relaunch: `tccutil reset All app.podboost.PodBoost` |
 
+## Releasing
+
+One command publishes a new version: it bumps the version, runs the tests,
+builds and zips the app, commits and tags, creates the GitHub release and
+updates the Homebrew tap.
+
+```bash
+scripts/release.sh 1.1.0 --dry-run   # everything locally, nothing published
+scripts/release.sh 1.1.0             # publish
+```
+
+Add `--notes FILE` to put your own text above the generated list of changes.
+The script needs a clean `main` branch that isn't behind `origin` and `gh`
+logged in with push access to this repository and the tap.
+
 ## Project layout
 
 ```
 podboost/
 ├── build.rs            # embeds Info.plist into the binary
 ├── build-app.sh        # builds and signs dist/PodBoost.app
+├── scripts/release.sh  # publishes a new version (GitHub + Homebrew)
 ├── Info.plist          # bundle ID, minimum macOS, permission prompts
 └── src/
     ├── main.rs         # app state, background jobs and the cards

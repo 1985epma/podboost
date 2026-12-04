@@ -10,7 +10,7 @@ across headphones of any brand, and firmware checks with an update assistant.
 ![Platform](https://img.shields.io/badge/platform-macOS%2014.2%2B%20%7C%20Linux%20%7C%20Windows%2011-black)
 ![Language](https://img.shields.io/badge/language-Rust%202024-orange)
 ![UI](https://img.shields.io/badge/UI-egui%200.38-blue)
-![Version](https://img.shields.io/badge/version-1.0.0-brightgreen)
+![Version](https://img.shields.io/badge/version-1.1.0-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 ## Screenshots

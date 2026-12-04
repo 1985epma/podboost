@@ -19,6 +19,7 @@ across headphones of any brand, and firmware checks with an update assistant.
 
 - [Features](#features)
 - [Requirements](#requirements)
+- [Install](#install)
 - [Build and run](#build-and-run)
 - [Using PodBoost](#using-podboost)
 - [How it works](#how-it-works)
@@ -50,6 +51,24 @@ across headphones of any brand, and firmware checks with an update assistant.
   or wired output
 - To build: [Rust](https://rustup.rs) (edition 2024) and the Xcode Command Line
   Tools (`xcode-select --install`)
+
+## Install
+
+With [Homebrew](https://brew.sh):
+
+```bash
+brew tap 1985epma/podboost
+brew trust 1985epma/podboost
+brew install --cask podboost
+```
+
+Or download `PodBoost-<version>.zip` from the
+[latest release](https://github.com/1985epma/podboost/releases/latest), unzip it
+and move `PodBoost.app` to `/Applications`.
+
+**First launch:** PodBoost isn't notarized by Apple, so macOS blocks the first
+open. Go to **System Settings › Privacy & Security** and click **Open Anyway**.
+Prebuilt releases are for Apple Silicon; on Intel Macs, build from source.
 
 ## Build and run
 

@@ -1,0 +1,206 @@
+# Builds the Linux and Windows packages and attaches them to the GitHub release.
+# macOS releases are made locally with scripts/release.sh; publishing that release
+# (or running this workflow by hand with a tag) triggers this workflow.
+name: Release packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build and upload to (e.g. v1.1.0). Leave empty to build artifacts only.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The tag for releases and manual runs with a tag, otherwise the branch the run was started on.
+  SOURCE_REF: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+
+jobs:
+  version:
+    name: Read version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE_REF }}
+
+      - name: Read the version from Cargo.toml
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [ -n "$TAG" ] && [ "$TAG" != "v$version" ] && [ "$TAG" != "$version" ]; then
+            echo "::error::Tag $TAG doesn't match the Cargo.toml version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Version $version, tag ${TAG:-<none, artifacts only>}"
+
+  linux-x86_64:
+    name: Linux .deb and .rpm (x86_64)
+    needs: version
+    # The oldest supported runner, so the packages work on older glibc versions too.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE_REF }}
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libpulse-dev libdbus-1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deb and cargo-generate-rpm
+        run: cargo install --locked cargo-deb cargo-generate-rpm
+
+      - name: Build
+        run: |
+          cargo build --release --locked
+          strip target/release/podboost
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cargo deb --no-build --output "dist/podboost_${VERSION}_amd64.deb"
+          cargo generate-rpm --output "dist/podboost-${VERSION}-1.x86_64.rpm"
+          dpkg-deb --info "dist/podboost_${VERSION}_amd64.deb"
+          dpkg-deb --contents "dist/podboost_${VERSION}_amd64.deb"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  flatpak:
+    name: Flatpak (x86_64)
+    needs: version
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      options: --privileged
+    env:
+      BUNDLE: PodBoost-${{ needs.version.outputs.version }}-x86_64.flatpak
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE_REF }}
+
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: ${{ env.BUNDLE }}
+          manifest-path: packaging/flatpak/io.github._1985epma.PodBoost.yml
+          cache-key: flatpak-builder-${{ github.sha }}
+          arch: x86_64
+          upload-artifact: false
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: flatpak-x86_64
+          path: ${{ env.BUNDLE }}
+          if-no-files-found: error
+
+  windows-x86_64:
+    name: Windows build (x86_64)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE_REF }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows-exe
+          path: target/x86_64-pc-windows-msvc/release/podboost.exe
+          if-no-files-found: error
+
+  msi:
+    name: Windows MSI (x64)
+    needs: [version, windows-x86_64]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SOURCE_REF }}
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: windows-exe
+          path: bin
+
+      - name: Install wixl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wixl msitools
+
+      - name: Build the MSI
+        run: |
+          # MSI versions are numeric: drop any pre-release suffix (1.2.0-beta.1 -> 1.2.0).
+          msi_version="${VERSION%%-*}"
+          mkdir -p dist
+          wixl -a x64 -D Version="$msi_version" -D BinDir=bin \
+            -o "dist/PodBoost-${VERSION}-x64.msi" packaging/windows/podboost.wxs
+          msiinfo suminfo "dist/PodBoost-${VERSION}-x64.msi"
+          msiinfo export "dist/PodBoost-${VERSION}-x64.msi" Property
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows-msi
+          path: dist/*.msi
+          if-no-files-found: error
+
+  publish:
+    name: Upload to the GitHub release
+    needs: [version, linux-x86_64, flatpak, msi]
+    if: needs.version.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: '{linux-x86_64,flatpak-x86_64,windows-msi}'
+          merge-multiple: true
+          path: dist
+
+      - name: Upload the packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          ls -l dist
+          (cd dist && sha256sum -- *)
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

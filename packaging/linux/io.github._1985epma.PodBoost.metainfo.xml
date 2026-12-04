@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github._1985epma.PodBoost</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>PodBoost</name>
+  <summary>AirPods companion with battery, noise control, EQ and audio sharing</summary>
+
+  <developer id="io.github._1985epma">
+    <name>EPMA - Everton</name>
+  </developer>
+
+  <description>
+    <p>
+      PodBoost puts everything you want from your AirPods in one window: per-bud
+      battery levels with low-battery alerts, one-click connect, noise control, a
+      system-wide equalizer with expert genre presets, audio sharing across
+      headphones of any brand, and firmware checks with an update assistant.
+    </p>
+    <ul>
+      <li>Left, right and case battery levels, with a notification when a bud runs low</li>
+      <li>Connect or disconnect with one click</li>
+      <li>Noise Cancellation, Transparency and Adaptive modes on supported models</li>
+      <li>Pick the audio output and set its volume</li>
+      <li>Share Audio: play the same sound on two or more headphones, AirPods or any other brand</li>
+      <li>Genre Studio with expert-tuned EQ curves for Metal, Rock and Electronic</li>
+      <li>10-band system-wide equalizer with up to +12 dB of boost and a limiter</li>
+      <li>Installed versus latest firmware, with an update assistant</li>
+    </ul>
+    <p>
+      PodBoost is an independent open source project and is not affiliated with Apple.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">io.github._1985epma.PodBoost.desktop</launchable>
+  <provides>
+    <binary>podboost</binary>
+  </provides>
+
+  <url type="homepage">https://github.com/1985epma/podboost</url>
+  <url type="bugtracker">https://github.com/1985epma/podboost/issues</url>
+  <url type="vcs-browser">https://github.com/1985epma/podboost</url>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#A9B8FC</color>
+    <color type="primary" scheme_preference="dark">#4A2F8F</color>
+  </branding>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Battery rings, noise control and audio output</caption>
+      <image>https://raw.githubusercontent.com/1985epma/podboost/main/docs/screenshots/overview.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Share Audio with headphones of any brand</caption>
+      <image>https://raw.githubusercontent.com/1985epma/podboost/main/docs/screenshots/share-audio.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Genre Studio with expert-tuned presets</caption>
+      <image>https://raw.githubusercontent.com/1985epma/podboost/main/docs/screenshots/genre-studio.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>10-band equalizer and boost</caption>
+      <image>https://raw.githubusercontent.com/1985epma/podboost/main/docs/screenshots/equalizer.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Firmware version and update assistant</caption>
+      <image>https://raw.githubusercontent.com/1985epma/podboost/main/docs/screenshots/firmware.png</image>
+    </screenshot>
+  </screenshots>
+
+  <releases>
+    <release version="1.1.0" date="2026-12-04">
+      <description>
+        <p>PodBoost now runs on Linux and Windows.</p>
+        <ul>
+          <li>Linux packages: .deb, .rpm and Flatpak</li>
+          <li>Windows 11 installer (MSI)</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
+
+  <content_rating type="oars-1.1"/>
+</component>

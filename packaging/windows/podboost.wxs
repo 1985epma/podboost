@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PodBoost MSI for Windows 11 x64 (WiX v3 syntax, built with msitools' wixl).
+
+  Build:
+    wixl -a x64 -D Version=1.1.0 -D BinDir=target/x86_64-pc-windows-msvc/release \
+         -o PodBoost-1.1.0-x64.msi packaging/windows/podboost.wxs
+
+  Run it from the repository root: wixl resolves file paths against the current
+  directory and only accepts relative ones. -a x64 makes it a 64-bit package.
+  Version must be numeric (major.minor.patch). The UpgradeCode below is fixed
+  forever: it is what lets a newer MSI replace an older install.
+-->
+<?ifndef var.Version?>
+  <?error Pass the version with -D Version=x.y.z?>
+<?endif?>
+<?ifndef var.BinDir?>
+  <?error Pass the folder that holds podboost.exe with -D BinDir=path?>
+<?endif?>
+<?ifndef var.IconFile?>
+  <?define IconFile = "packaging/windows/podboost.ico"?>
+<?endif?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="PodBoost"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="EPMA - Everton"
+           UpgradeCode="75F84582-E8B9-46AE-9A13-87BF6E1401C4">
+
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Manufacturer="EPMA - Everton"
+             Description="PodBoost $(var.Version) installer"
+             Comments="AirPods companion with battery, noise control, EQ and audio sharing"/>
+
+    <Media Id="1" Cabinet="podboost.cab" EmbedCab="yes"/>
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of PodBoost is already installed."/>
+
+    <Icon Id="PodBoostIcon" SourceFile="$(var.IconFile)"/>
+    <Property Id="ARPPRODUCTICON" Value="PodBoostIcon"/>
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/1985epma/podboost"/>
+    <Property Id="ARPHELPLINK" Value="https://github.com/1985epma/podboost/issues"/>
+    <Property Id="ARPCOMMENTS" Value="AirPods companion with battery, noise control, EQ and audio sharing"/>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="PodBoost">
+          <Component Id="MainExecutable" Guid="ACE053DC-EA80-4555-A63B-16BC91BCB4F4" Win64="yes">
+            <File Id="PodBoostExe" Name="podboost.exe" Source="$(var.BinDir)/podboost.exe" KeyPath="yes"/>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <!-- A plain (non-advertised) shortcut; the registry value is its key path. -->
+        <Component Id="StartMenuShortcut" Guid="0406F88D-A99A-44EC-A39E-D3C19A37BE78" Win64="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Name="PodBoost"
+                    Description="AirPods companion with battery, noise control, EQ and audio sharing"
+                    Target="[INSTALLDIR]podboost.exe"
+                    WorkingDirectory="INSTALLDIR"
+                    Icon="PodBoostIcon"
+                    IconIndex="0"/>
+          <RegistryValue Root="HKLM" Key="Software\PodBoost" Name="StartMenuShortcut"
+                         Type="integer" Value="1" KeyPath="yes"/>
+        </Component>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="PodBoost" Level="1">
+      <ComponentRef Id="MainExecutable"/>
+      <ComponentRef Id="StartMenuShortcut"/>
+    </Feature>
+  </Product>
+</Wix>

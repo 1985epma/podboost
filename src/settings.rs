@@ -1,4 +1,6 @@
-//! Preferences saved to ~/Library/Application Support/PodBoost/settings.json
+//! Preferences saved as settings.json in the OS's config folder:
+//! macOS ~/Library/Application Support/PodBoost, Windows %APPDATA%\PodBoost,
+//! Linux ~/.config/podboost.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -37,8 +39,7 @@ impl Default for Settings {
 }
 
 fn path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/PodBoost/settings.json"))
+    Some(crate::platform::config_dir()?.join("settings.json"))
 }
 
 impl Settings {

@@ -1,16 +1,121 @@
 [package]
 name = "podboost"
 version = "1.0.0"
-description = "AirPods companion app for macOS"
+description = "AirPods companion with battery, noise control, EQ and audio sharing"
+repository = "https://github.com/1985epma/podboost"
+authors = ["EPMA - Everton"]
 license = "MIT"
 edition = "2024"
 
 [dependencies]
+eframe = "0.38.0"
+png = "0.17"
+serde_json = "1.0.154"
+ureq = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10.1"
 cpal = "0.18.2"
-eframe = "0.38.0"
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
-png = "0.17"
 ringbuf = "0.6.0"
-serde_json = "1.0.154"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+libpulse-binding = "2"
+libpulse-simple-binding = "2"
+notify-rust = "4"
+zbus = "5"
+
+# The icons (🎧 🔈 🔊) come from the system fonts on macOS; elsewhere egui's
+# bundled emoji font draws them.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
+
+# Windows section: owned by the Windows backend work.
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = "0.18.2"
+notify-rust = "4"
+ringbuf = "0.6.0"
+# Same major as cpal's, so only one copy gets built.
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_System_Console",
+    "Foundation",
+    "Foundation_Collections",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Enumeration",
+    "Devices_Radios",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Devices_Properties",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+# Linux .deb, built with `cargo deb` (packaging owned by packaging/ and .github/workflows/release.yml).
+[package.metadata.deb]
+name = "podboost"
+section = "sound"
+priority = "optional"
+depends = "$auto, libpulse0"
+recommends = "bluez, pipewire-pulse | pulseaudio"
+extended-description = """\
+PodBoost shows per-bud AirPods battery levels with low-battery alerts, \
+connects with one click, switches noise control, applies a system-wide \
+equalizer with genre presets, shares audio across headphones of any brand \
+and checks for firmware updates."""
+license-file = ["LICENSE", "0"]
+assets = [
+    ["target/release/podboost", "usr/bin/", "755"],
+    ["packaging/linux/io.github._1985epma.PodBoost.desktop", "usr/share/applications/", "644"],
+    ["packaging/linux/io.github._1985epma.PodBoost.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["packaging/icons/podboost.svg", "usr/share/icons/hicolor/scalable/apps/io.github._1985epma.PodBoost.svg", "644"],
+    ["packaging/icons/hicolor/16x16/apps/io.github._1985epma.PodBoost.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["packaging/icons/hicolor/32x32/apps/io.github._1985epma.PodBoost.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["packaging/icons/hicolor/48x48/apps/io.github._1985epma.PodBoost.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["packaging/icons/hicolor/64x64/apps/io.github._1985epma.PodBoost.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["packaging/icons/hicolor/128x128/apps/io.github._1985epma.PodBoost.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["packaging/icons/hicolor/256x256/apps/io.github._1985epma.PodBoost.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["packaging/icons/hicolor/512x512/apps/io.github._1985epma.PodBoost.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
+    ["README.md", "usr/share/doc/podboost/", "644"],
+]
+
+# Linux .rpm, built with `cargo generate-rpm` after `cargo build --release`.
+# Library requirements (libpulse.so.0, libpulse-simple.so.0, ...) come from auto-req,
+# so the package works on Fedora (pulseaudio-libs) and openSUSE (libpulse0) alike.
+[package.metadata.generate-rpm]
+name = "podboost"
+license = "MIT"
+summary = "AirPods companion with battery, noise control, EQ and audio sharing"
+url = "https://github.com/1985epma/podboost"
+assets = [
+    { source = "target/release/podboost", dest = "/usr/bin/podboost", mode = "755" },
+    { source = "packaging/linux/io.github._1985epma.PodBoost.desktop", dest = "/usr/share/applications/io.github._1985epma.PodBoost.desktop", mode = "644" },
+    { source = "packaging/linux/io.github._1985epma.PodBoost.metainfo.xml", dest = "/usr/share/metainfo/io.github._1985epma.PodBoost.metainfo.xml", mode = "644" },
+    { source = "packaging/icons/podboost.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github._1985epma.PodBoost.svg", mode = "644" },
+    { source = "packaging/icons/hicolor/16x16/apps/io.github._1985epma.PodBoost.png", dest = "/usr/share/icons/hicolor/16x16/apps/io.github._1985epma.PodBoost.png", mode = "644" },
+    { source = "packaging/icons/hicolor/32x32/apps/io.github._1985epma.PodBoost.png", dest = "/usr/share/icons/hicolor/32x32/apps/io.github._1985epma.PodBoost.png", mode = "644" },
+    { source = "packaging/icons/hicolor/48x48/apps/io.github._1985epma.PodBoost.png", dest = "/usr/share/icons/hicolor/48x48/apps/io.github._1985epma.PodBoost.png", mode = "644" },
+    { source = "packaging/icons/hicolor/64x64/apps/io.github._1985epma.PodBoost.png", dest = "/usr/share/icons/hicolor/64x64/apps/io.github._1985epma.PodBoost.png", mode = "644" },
+    { source = "packaging/icons/hicolor/128x128/apps/io.github._1985epma.PodBoost.png", dest = "/usr/share/icons/hicolor/128x128/apps/io.github._1985epma.PodBoost.png", mode = "644" },
+    { source = "packaging/icons/hicolor/256x256/apps/io.github._1985epma.PodBoost.png", dest = "/usr/share/icons/hicolor/256x256/apps/io.github._1985epma.PodBoost.png", mode = "644" },
+    { source = "packaging/icons/hicolor/512x512/apps/io.github._1985epma.PodBoost.png", dest = "/usr/share/icons/hicolor/512x512/apps/io.github._1985epma.PodBoost.png", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/podboost/LICENSE", mode = "644", doc = true },
+    { source = "README.md", dest = "/usr/share/doc/podboost/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.recommends]
+bluez = "*"

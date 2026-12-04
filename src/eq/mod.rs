@@ -1,21 +1,30 @@
-//! 10-band equalizer + volume boost for all of the Mac's audio.
+//! 10-band equalizer + volume boost for all of the computer's audio.
 //!
-//! Signal path:
-//!   apps → [Core Audio tap, original muted] → queue (ring buffer)
-//!        → resampling → EQ → boost → limiter → default output (cpal)
+//! This module holds what every OS shares: presets, the filters and the
+//! per-sample processing (`Dsp`). Each backend wires it to the system:
+//!   macOS:   Core Audio process tap → DSP → default output (cpal)
+//!   Linux:   PulseAudio/PipeWire virtual sink → DSP → real output
+//!   Windows: writes the curve for Equalizer APO, which runs it system-wide
 
-use std::ffi::c_void;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// Frames received from the tap since start (diagnostics).
-pub static TAP_FRAMES: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use ringbuf::traits::{Consumer, Observer, Producer, Split};
-use ringbuf::{HeapCons, HeapProd, HeapRb};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
 
-use crate::coreaudio::{self, AudioBufferList, AudioObjectID, OSStatus, SystemTap};
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::*;
+
+/// Audio frames processed since start (diagnostics).
+pub static FRAMES: AtomicU64 = AtomicU64::new(0);
 
 pub const BANDS: usize = 10;
 pub const FREQS: [f32; BANDS] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
@@ -200,6 +209,7 @@ pub struct EqParams {
     version: AtomicU32,
 }
 
+
 impl EqParams {
     pub fn new() -> Self {
         Self {
@@ -217,7 +227,12 @@ impl EqParams {
         self.version.fetch_add(1, Ordering::Release);
     }
 
-    fn snapshot(&self) -> ([f32; BANDS], f32) {
+    /// Changes every time `set` is called.
+    pub fn version(&self) -> u32 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    pub fn snapshot(&self) -> ([f32; BANDS], f32) {
         let gains = std::array::from_fn(|i| f32::from_bits(self.gains[i].load(Ordering::Relaxed)));
         (gains, f32::from_bits(self.boost.load(Ordering::Relaxed)))
     }
@@ -238,7 +253,10 @@ struct Biquad {
     b2: f32,
     a1: f32,
     a2: f32,
+    // Filter state: only used where PodBoost runs its own DSP (not Windows).
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     z1: [f32; 2],
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     z2: [f32; 2],
 }
 
@@ -289,6 +307,7 @@ impl Biquad {
     }
 
     #[inline]
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn process(&mut self, ch: usize, x: f32) -> f32 {
         let y = self.b0 * x + self.z1[ch];
         self.z1[ch] = self.b1 * x - self.a1 * y + self.z2[ch];
@@ -322,30 +341,41 @@ pub fn response_db(gains: &[f32; BANDS], freqs: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 const LIMITER_CEILING: f32 = 0.97;
 
-/// Runs on cpal's audio thread.
-struct Processor {
-    params: Arc<EqParams>,
-    ratio: Arc<AtomicU64>,
+/// The filters, boost and limiter for a stereo stream at one sample rate.
+/// Lives on the audio thread; picks up new settings from `EqParams` lock-free.
+/// Not used on Windows, where Equalizer APO does the processing.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub struct Dsp {
+    params: std::sync::Arc<EqParams>,
     version: u32,
     fs: f32,
     bands: [Biquad; BANDS],
     gain: f32,
     limiter_gain: f32,
     release: f32,
-    pos: f64,
-    prev: [f32; 2],
-    cur: [f32; 2],
-    queue: HeapCons<f32>,
-    primed: bool,
-    target_samples: usize,
-    max_samples: usize,
 }
 
-impl Processor {
-    fn refresh_params(&mut self) {
-        let v = self.params.version.load(Ordering::Acquire);
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+impl Dsp {
+    pub fn new(params: std::sync::Arc<EqParams>, sample_rate: f32) -> Self {
+        Self {
+            params,
+            version: 0,
+            fs: sample_rate,
+            bands: [Biquad::default(); BANDS],
+            gain: 1.0,
+            limiter_gain: 1.0,
+            // Limiter release: ~150 ms.
+            release: 1.0 - (-1.0 / (0.15 * sample_rate)).exp(),
+        }
+    }
+
+    /// Call once per buffer, before processing it.
+    pub fn refresh_params(&mut self) {
+        let v = self.params.version();
         if v == self.version {
             return;
         }
@@ -357,189 +387,54 @@ impl Processor {
         self.gain = 10f32.powf(boost / 20.0);
     }
 
-    fn next_input_frame(&mut self) -> [f32; 2] {
-        if self.queue.occupied_len() >= 2 {
-            let l = self.queue.try_pop().unwrap_or(0.0);
-            let r = self.queue.try_pop().unwrap_or(0.0);
-            [l, r]
+    /// Boost → EQ → limiter (instant attack, smooth release) for one frame.
+    #[inline]
+    pub fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let mut s = frame;
+        for (ch, x) in s.iter_mut().enumerate() {
+            let mut v = *x * self.gain;
+            for band in &mut self.bands {
+                v = band.process(ch, v);
+            }
+            *x = v;
+        }
+        let peak = s[0].abs().max(s[1].abs());
+        if peak * self.limiter_gain > LIMITER_CEILING {
+            self.limiter_gain = LIMITER_CEILING / peak;
         } else {
-            self.primed = false; // underrun: wait for the queue to refill
-            [0.0; 2]
+            self.limiter_gain += (1.0 - self.limiter_gain) * self.release;
         }
-    }
-
-    fn render(&mut self, out: &mut [f32], channels: usize) {
-        self.refresh_params();
-        if !self.primed {
-            if self.queue.occupied_len() >= self.target_samples {
-                self.primed = true;
-            } else {
-                out.fill(0.0);
-                return;
-            }
-        }
-        // Too much latency built up (clock drift): drop the excess.
-        let queued = self.queue.occupied_len();
-        if queued > self.max_samples {
-            let extra = (queued - self.target_samples) & !1;
-            self.queue.skip(extra);
-        }
-        let ratio = f64::from_bits(self.ratio.load(Ordering::Relaxed));
-        for frame in out.chunks_mut(channels) {
-            while self.pos >= 1.0 {
-                self.prev = self.cur;
-                self.cur = self.next_input_frame();
-                self.pos -= 1.0;
-            }
-            let t = self.pos as f32;
-            let mut s = [
-                self.prev[0] + (self.cur[0] - self.prev[0]) * t,
-                self.prev[1] + (self.cur[1] - self.prev[1]) * t,
-            ];
-            self.pos += ratio;
-
-            for (ch, x) in s.iter_mut().enumerate() {
-                let mut v = *x * self.gain;
-                for band in &mut self.bands {
-                    v = band.process(ch, v);
-                }
-                *x = v;
-            }
-            // Limiter: instant attack, smooth release (~150 ms).
-            let peak = s[0].abs().max(s[1].abs());
-            if peak * self.limiter_gain > LIMITER_CEILING {
-                self.limiter_gain = LIMITER_CEILING / peak;
-            } else {
-                self.limiter_gain += (1.0 - self.limiter_gain) * self.release;
-            }
-            let (l, r) = (s[0] * self.limiter_gain, s[1] * self.limiter_gain);
-            match frame.len() {
-                1 => frame[0] = 0.5 * (l + r),
-                _ => {
-                    frame[0] = l;
-                    frame[1] = r;
-                    frame[2..].fill(0.0);
-                }
-            }
-        }
+        [s[0] * self.limiter_gain, s[1] * self.limiter_gain]
     }
 }
 
-struct TapClient {
-    queue: HeapProd<f32>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
 
-/// Receives the captured audio (Core Audio real-time thread).
-unsafe extern "C" fn on_tap_audio(
-    _device: AudioObjectID,
-    _now: *const c_void,
-    input: *const AudioBufferList,
-    _input_time: *const c_void,
-    _output: *mut AudioBufferList,
-    _output_time: *const c_void,
-    client: *mut c_void,
-) -> OSStatus {
-    unsafe {
-        let client = &mut *(client as *mut TapClient);
-        let Some(list) = input.as_ref() else { return 0 };
-        let bufs = list.buffers();
-        let Some(first) = bufs.first() else { return 0 };
-        if first.data.is_null() {
-            return 0;
+    #[test]
+    fn flat_curve_is_transparent_and_limiter_caps_peaks() {
+        let params = Arc::new(EqParams::new());
+        let mut dsp = Dsp::new(params.clone(), 48_000.0);
+        dsp.refresh_params();
+        let out = dsp.process([0.5, -0.25]);
+        assert!((out[0] - 0.5).abs() < 1e-4 && (out[1] + 0.25).abs() < 1e-4);
+
+        params.set(&[0.0; BANDS], 12.0); // 4x gain
+        dsp.refresh_params();
+        for _ in 0..100 {
+            let out = dsp.process([0.9, 0.9]);
+            assert!(out[0].abs() <= LIMITER_CEILING + 1e-4);
         }
-        let frames = first.byte_size as u64 / 4 / first.channels.max(1) as u64;
-        TAP_FRAMES.fetch_add(frames, Ordering::Relaxed);
-        let as_slice = |b: &coreaudio::AudioBuffer| {
-            std::slice::from_raw_parts(b.data as *const f32, b.byte_size as usize / 4)
-        };
-        if bufs.len() == 1 {
-            // Interleaved: L R L R …
-            let ch = first.channels.max(1) as usize;
-            for f in as_slice(first).chunks_exact(ch) {
-                let pair = [f[0], *f.get(1).unwrap_or(&f[0])];
-                if client.queue.vacant_len() < 2 {
-                    break;
-                }
-                client.queue.push_slice(&pair);
-            }
-        } else if !bufs[1].data.is_null() {
-            // One buffer per channel.
-            for (&l, &r) in as_slice(&bufs[0]).iter().zip(as_slice(&bufs[1])) {
-                if client.queue.vacant_len() < 2 {
-                    break;
-                }
-                client.queue.push_slice(&[l, r]);
-            }
-        }
-        0
     }
-}
 
-/// A running equalizer. When dropped, audio goes back to normal.
-pub struct EqEngine {
-    tap: Option<SystemTap>,
-    client: *mut TapClient,
-    _stream: cpal::Stream,
-    /// Default output at the time the EQ was turned on.
-    pub output_device: AudioObjectID,
-}
-
-impl EqEngine {
-    pub fn start(params: Arc<EqParams>) -> Result<Self, String> {
-        let output_device = coreaudio::default_output();
-        let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("No audio output available.")?;
-        let supported = device.default_output_config().map_err(|e| e.to_string())?;
-        if supported.sample_format() != cpal::SampleFormat::F32 {
-            return Err(format!("Unsupported output format: {:?}", supported.sample_format()));
-        }
-        let config = supported.config();
-        let out_rate = config.sample_rate as f64;
-        let channels = config.channels as usize;
-
-        // Queue holding up to 1 s of stereo audio.
-        let (prod, cons) = HeapRb::<f32>::new(out_rate as usize * 2).split();
-        let ratio = Arc::new(AtomicU64::new(1f64.to_bits()));
-        let mut processor = Processor {
-            params,
-            ratio: ratio.clone(),
-            version: 0,
-            fs: out_rate as f32,
-            bands: [Biquad::default(); BANDS],
-            gain: 1.0,
-            limiter_gain: 1.0,
-            release: 1.0 - (-1.0 / (0.15 * out_rate as f32)).exp(),
-            pos: 1.0,
-            prev: [0.0; 2],
-            cur: [0.0; 2],
-            queue: cons,
-            primed: false,
-            target_samples: (out_rate * 0.04) as usize * 2, // ~40 ms
-            max_samples: (out_rate * 0.15) as usize * 2,    // ~150 ms
-        };
-        let stream = device
-            .build_output_stream(
-                config,
-                move |data: &mut [f32], _| processor.render(data, channels),
-                |e| eprintln!("PodBoost: audio output error: {e}"),
-                None,
-            )
-            .map_err(|e| format!("Couldn't open the audio output: {e}"))?;
-        stream.play().map_err(|e| e.to_string())?;
-
-        let client = Box::into_raw(Box::new(TapClient { queue: prod }));
-        let mut engine = EqEngine { tap: None, client, _stream: stream, output_device };
-        let tap = unsafe { SystemTap::start(on_tap_audio, client.cast())? };
-        ratio.store((tap.format.sample_rate / out_rate).to_bits(), Ordering::Relaxed);
-        engine.tap = Some(tap);
-        Ok(engine)
-    }
-}
-
-impl Drop for EqEngine {
-    fn drop(&mut self) {
-        // Stop the capture first (the original sound returns), then free the queue.
-        self.tap.take();
-        unsafe { drop(Box::from_raw(self.client)) };
+    #[test]
+    fn response_matches_gains_at_band_centres() {
+        let mut gains = [0.0; BANDS];
+        gains[5] = 6.0; // 1 kHz
+        let r = response_db(&gains, &[1000.0, 100.0]);
+        assert!((r[0] - 6.0).abs() < 0.5, "{r:?}");
+        assert!(r[1].abs() < 0.5, "{r:?}");
     }
 }

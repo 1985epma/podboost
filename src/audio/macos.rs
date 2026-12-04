@@ -1,4 +1,4 @@
-//! Minimal Core Audio FFI: audio outputs, volume and the "process tap"
+//! macOS backend, a minimal Core Audio FFI: audio outputs, volume and the "process tap"
 //! (system-wide audio capture, macOS 14.2+).
 
 use std::ffi::c_void;
@@ -13,6 +13,16 @@ use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::msg_send;
 use objc2_foundation::{NSArray, NSNumber, NSString};
+
+use super::{OutputDevice, Transport, UNKNOWN};
+
+/// Core Audio can build multi-output devices.
+pub const CAN_SHARE: bool = true;
+/// Nothing to clean up on macOS (shared outputs are removed by the app).
+pub fn cleanup_leftovers() {}
+
+/// Shown under the shared outputs' volume sliders.
+pub const SHARE_VOLUME_NOTE: &str = "The volume keys don't control a shared output: use these sliders.";
 
 pub type AudioObjectID = u32;
 pub type OSStatus = i32;
@@ -105,7 +115,6 @@ const fn fourcc(s: &[u8; 4]) -> u32 {
 }
 
 const SYSTEM_OBJECT: AudioObjectID = 1;
-pub const UNKNOWN: AudioObjectID = 0;
 const SCOPE_GLOBAL: u32 = fourcc(b"glob");
 const SCOPE_OUTPUT: u32 = fourcc(b"outp");
 const ELEMENT_MAIN: u32 = 0;
@@ -150,38 +159,18 @@ fn get_string(id: AudioObjectID, selector: u32) -> Option<String> {
     Some(unsafe { CFString::wrap_under_create_rule(raw) }.to_string())
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct OutputDevice {
-    pub id: AudioObjectID,
-    pub name: String,
-    /// Persistent identifier (survives reconnects, unlike `id`).
-    pub uid: String,
-    pub transport: u32,
-}
-
-pub const TRANSPORT_BLUETOOTH: u32 = fourcc(b"blue");
-pub const TRANSPORT_BLUETOOTH_LE: u32 = fourcc(b"blea");
-pub const TRANSPORT_AGGREGATE: u32 = fourcc(b"grup");
-
-impl OutputDevice {
-    pub fn is_bluetooth(&self) -> bool {
-        matches!(self.transport, TRANSPORT_BLUETOOTH | TRANSPORT_BLUETOOTH_LE)
-    }
-
-    /// Short description of how the device is connected.
-    pub fn kind(&self) -> &'static str {
-        match &self.transport.to_be_bytes() {
-            b"blue" | b"blea" => "Bluetooth",
-            b"bltn" => "Built-in",
-            b"usb " => "USB",
-            b"hdmi" => "HDMI",
-            b"dprt" => "DisplayPort",
-            b"airp" => "AirPlay",
-            b"thun" => "Thunderbolt",
-            b"virt" => "Virtual",
-            b"grup" => "Multi-output",
-            _ => "Audio device",
-        }
+fn transport_of(code: u32) -> Transport {
+    match &code.to_be_bytes() {
+        b"blue" | b"blea" => Transport::Bluetooth,
+        b"bltn" => Transport::BuiltIn,
+        b"usb " => Transport::Usb,
+        b"hdmi" => Transport::Hdmi,
+        b"dprt" => Transport::DisplayPort,
+        b"airp" => Transport::AirPlay,
+        b"thun" => Transport::Thunderbolt,
+        b"virt" => Transport::Virtual,
+        b"grup" => Transport::Aggregate,
+        _ => Transport::Other,
     }
 }
 
@@ -226,7 +215,7 @@ pub fn output_devices() -> Vec<OutputDevice> {
                 id,
                 name: get_string(id, OBJ_NAME)?,
                 uid: get_string(id, DEV_UID).unwrap_or_default(),
-                transport: unsafe { get(id, &addr(DEV_TRANSPORT, SCOPE_GLOBAL, ELEMENT_MAIN), 0u32) }.unwrap_or(0),
+                transport: transport_of(unsafe { get(id, &addr(DEV_TRANSPORT, SCOPE_GLOBAL, ELEMENT_MAIN), 0u32) }.unwrap_or(0)),
             })
         })
         .collect()

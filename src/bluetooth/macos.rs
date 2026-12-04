@@ -1,4 +1,4 @@
-//! AirPods access through IOBluetooth (Objective-C, via objc2).
+//! macOS backend: AirPods access through IOBluetooth (Objective-C, via objc2).
 //!
 //! Per-bud battery and noise control use *private* `IOBluetoothDevice`
 //! methods (`batteryPercentLeft`, `listeningMode`, `setListeningMode:` …).
@@ -14,6 +14,11 @@ use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{msg_send, sel};
 use objc2_foundation::NSString;
 
+use super::{ADAPTIVE_PRODUCT_IDS, AudioPeer, ListeningMode, Pod, ProfilerEntry, normalize_address};
+
+/// macOS lets apps change the noise control mode.
+pub const NOISE_CONTROL: bool = true;
+
 #[link(name = "IOBluetooth", kind = "framework")]
 unsafe extern "C" {
     fn IOBluetoothPreferenceGetControllerPowerState() -> i32;
@@ -22,96 +27,6 @@ unsafe extern "C" {
 /// `true` if the Mac's Bluetooth is on.
 pub fn bluetooth_powered() -> bool {
     unsafe { IOBluetoothPreferenceGetControllerPowerState() != 0 }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ListeningMode {
-    Off = 1,
-    NoiseCancellation = 2,
-    Transparency = 3,
-    Adaptive = 4,
-}
-
-impl ListeningMode {
-    pub const ALL: [ListeningMode; 4] = [
-        ListeningMode::Off,
-        ListeningMode::NoiseCancellation,
-        ListeningMode::Transparency,
-        ListeningMode::Adaptive,
-    ];
-
-    fn from_u8(v: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|m| *m as u8 == v)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            ListeningMode::Off => "Off",
-            ListeningMode::NoiseCancellation => "Noise Cancel",
-            ListeningMode::Transparency => "Transparency",
-            ListeningMode::Adaptive => "Adaptive",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct Pod {
-    /// Address formatted as `AA:BB:CC:11:22:33`.
-    pub address: String,
-    pub name: String,
-    pub connected: bool,
-    pub left: Option<u8>,
-    pub right: Option<u8>,
-    pub case_level: Option<u8>,
-    /// Single-battery headphones (e.g. AirPods Max).
-    pub single: Option<u8>,
-    pub mode: Option<ListeningMode>,
-    /// Raw `listeningMode` value (diagnostics).
-    pub mode_raw: Option<u8>,
-    pub supports_anc: bool,
-    pub supports_adaptive: bool,
-    pub product_id: Option<u32>,
-    /// Firmware of the buds and of the case (e.g. "9B47").
-    pub firmware: Option<String>,
-    pub case_firmware: Option<String>,
-}
-
-impl Pod {
-    /// Does this audio output name belong to these headphones?
-    pub fn matches_output(&self, output_name: &str) -> bool {
-        output_name == self.name
-            || output_name.starts_with(&self.name)
-            || self.name.starts_with(output_name)
-    }
-
-    /// Lowest level among the buds (used in the header and window title).
-    pub fn min_level(&self) -> Option<u8> {
-        [self.left, self.right, self.single].into_iter().flatten().min()
-    }
-}
-
-/// Data `system_profiler` keeps even while the headphones are disconnected.
-#[derive(Clone, Debug, Default)]
-pub struct ProfilerEntry {
-    /// Name the user gave the device (e.g. "Alex's AirPods Pro").
-    pub name: Option<String>,
-    pub left: Option<u8>,
-    pub right: Option<u8>,
-    pub case_level: Option<u8>,
-    pub single: Option<u8>,
-    pub product_id: Option<u32>,
-    pub vendor_id: Option<u32>,
-    pub minor_type: Option<String>,
-    pub firmware: Option<String>,
-    pub case_firmware: Option<String>,
-}
-
-/// Apple product IDs with Adaptive mode: AirPods Pro 2 (Lightning and
-/// USB-C), AirPods Pro 3 and AirPods 4 with Active Noise Cancellation.
-const ADAPTIVE_PRODUCT_IDS: [u32; 4] = [0x2014, 0x2024, 0x2027, 0x201B];
-
-fn normalize_address(s: &str) -> String {
-    s.trim().to_uppercase().replace('-', ":")
 }
 
 fn ns_to_string(obj: *mut AnyObject) -> Option<String> {
@@ -223,14 +138,6 @@ unsafe fn read_pod(dev: &AnyObject, profiler: &HashMap<String, ProfilerEntry>) -
         }
         Some(pod)
     }
-}
-
-/// A paired Bluetooth audio device of any brand (headphones, speakers…).
-#[derive(Clone, Debug)]
-pub struct AudioPeer {
-    pub address: String,
-    pub name: String,
-    pub connected: bool,
 }
 
 /// Every paired device whose Bluetooth class is "audio/video".

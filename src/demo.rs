@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use eframe::egui::ColorImage;
 
 use crate::bluetooth::{AudioPeer, ListeningMode, Pod};
-use crate::coreaudio::OutputDevice;
+use crate::audio::{OutputDevice, Transport};
 use crate::settings::Settings;
 
 /// (file name, card to scroll to).
@@ -89,10 +89,6 @@ fn save_png(path: &Path, image: &ColorImage) -> Result<(), String> {
     writer.write_image_data(&data).map_err(|e| e.to_string())
 }
 
-fn fourcc(s: &[u8; 4]) -> u32 {
-    u32::from_be_bytes(*s)
-}
-
 pub fn pods() -> Vec<Pod> {
     vec![
         Pod {
@@ -121,17 +117,12 @@ pub fn pods() -> Vec<Pod> {
 }
 
 pub fn outputs() -> Vec<OutputDevice> {
-    let out = |id, name: &str, uid: &str, t: &[u8; 4]| OutputDevice {
-        id,
-        name: name.into(),
-        uid: uid.into(),
-        transport: fourcc(t),
-    };
+    let out = |id, name: &str, uid: &str, transport| OutputDevice { id, name: name.into(), uid: uid.into(), transport };
     vec![
-        out(1, "AirPods Pro", "demo-airpods", b"blue"),
-        out(2, "JBL Tune 770NC", "demo-jbl", b"blue"),
-        out(3, "MacBook Pro Speakers", "demo-speakers", b"bltn"),
-        out(4, "Studio Display Speakers", "demo-display", b"usb "),
+        out(1, "AirPods Pro", "demo-airpods", Transport::Bluetooth),
+        out(2, "JBL Tune 770NC", "demo-jbl", Transport::Bluetooth),
+        out(3, "MacBook Pro Speakers", "demo-speakers", Transport::BuiltIn),
+        out(4, "Studio Display Speakers", "demo-display", Transport::Usb),
     ]
 }
 

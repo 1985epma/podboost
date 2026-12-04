@@ -3,11 +3,11 @@
 //!
 //! macOS installs AirPods firmware by itself (UARP, a private service), and
 //! there is no public way to force it. PodBoost compares versions, sets up the
-//! conditions Apple asks for and watches for the version to change.
+//! conditions Apple asks for and watches for the version to change. Linux and
+//! Windows can't update AirPods at all; they still show Apple's latest version.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::process::{Child, Command, Stdio};
 
 /// Apple's "About firmware updates for AirPods" page.
 pub const APPLE_FIRMWARE_URL: &str = "https://support.apple.com/en-us/106340";
@@ -33,14 +33,17 @@ pub fn model_name(product_id: u32) -> Option<&'static str> {
 /// Downloads Apple's page and returns `model name → latest version`.
 /// Blocks for up to ~15 s: call it off the UI thread.
 pub fn fetch_latest() -> Result<HashMap<String, String>, String> {
-    let out = Command::new("/usr/bin/curl")
-        .args(["-sfL", "--max-time", "15", "-A", "Mozilla/5.0 (Macintosh) PodBoost", APPLE_FIRMWARE_URL])
-        .output()
-        .map_err(|e| format!("Couldn't run curl: {e}"))?;
-    if !out.status.success() {
-        return Err("Couldn't reach Apple's firmware page. Check your internet connection.".into());
-    }
-    let map = parse_latest(&String::from_utf8_lossy(&out.stdout));
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .user_agent(concat!("Mozilla/5.0 PodBoost/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .new_agent();
+    let html = agent
+        .get(APPLE_FIRMWARE_URL)
+        .call()
+        .and_then(|mut r| r.body_mut().read_to_string())
+        .map_err(|_| "Couldn't reach Apple's firmware page. Check your internet connection.".to_owned())?;
+    let map = parse_latest(&html);
     if map.is_empty() {
         return Err("Apple's firmware page changed and couldn't be read.".into());
     }
@@ -121,10 +124,13 @@ pub fn compare(installed: &str, latest: &str) -> Status {
 
 /// Keeps the Mac from idle-sleeping (the update needs it awake and nearby).
 /// The process is stopped when this value is dropped.
-pub struct KeepAwake(Child);
+#[cfg(target_os = "macos")]
+pub struct KeepAwake(std::process::Child);
 
+#[cfg(target_os = "macos")]
 impl KeepAwake {
     pub fn start() -> Option<Self> {
+        use std::process::{Command, Stdio};
         Command::new("/usr/bin/caffeinate")
             .args(["-i", "-t", "7200"])
             .stdout(Stdio::null())
@@ -135,6 +141,7 @@ impl KeepAwake {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for KeepAwake {
     fn drop(&mut self) {
         let _ = self.0.kill();

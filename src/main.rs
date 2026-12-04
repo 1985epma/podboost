@@ -1,17 +1,20 @@
-//! PodBoost: AirPods enhancements for macOS.
+//! PodBoost: AirPods enhancements for macOS, Linux and Windows.
 //! Battery and alerts, quick connect, noise control, output/volume, an
 //! equalizer with volume boost, firmware updates and audio sharing.
 
+// No console window behind the app on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod audio;
 mod bluetooth;
-mod coreaudio;
 mod demo;
 mod eq;
 mod firmware;
+mod platform;
 mod settings;
 mod ui_kit;
 
 use std::collections::{HashMap, HashSet};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -21,11 +24,14 @@ use eframe::egui::{self, Align2, Color32, FontId, RichText, Sense, Stroke, pos2,
 use ui_kit as kit;
 
 use bluetooth::{AudioPeer, ListeningMode, Pod, ProfilerEntry};
-use coreaudio::{AudioObjectID, OutputDevice};
+use audio::{DeviceId, OutputDevice};
 use eq::{EqEngine, EqParams};
 use settings::Settings;
 
 const REFRESH_EVERY: Duration = Duration::from_secs(2);
+/// Time for macOS to put the window on screen before anything that may wait
+/// for a permission prompt.
+const WINDOW_SHOW_DELAY: Duration = Duration::from_millis(400);
 const PROFILER_EVERY: Duration = Duration::from_secs(60);
 /// While waiting for a firmware update, read the version more often.
 const PROFILER_EVERY_WATCHING: Duration = Duration::from_secs(20);
@@ -33,7 +39,6 @@ const FIRMWARE_CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 const FIRMWARE_WATCH_LIMIT: Duration = Duration::from_secs(90 * 60);
 const SHARE_UID_PREFIX: &str = "app.podboost.share";
 const SHARE_COLOR: Color32 = Color32::from_rgb(45, 205, 190);
-const BLUETOOTH_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.BluetoothSettings";
 
 enum Job {
     Connected { name: String, switch_output: bool, result: Result<(), String> },
@@ -45,13 +50,14 @@ struct FirmwareWatch {
     address: String,
     from: Option<String>,
     started: Instant,
+    #[cfg(target_os = "macos")]
     _awake: Option<firmware::KeepAwake>,
 }
 
 /// The multi-output device that plays the same audio on several outputs.
 #[derive(Clone)]
 struct Share {
-    id: AudioObjectID,
+    id: DeviceId,
     /// (uid, name) of each output, in order; the first is the clock master.
     members: Vec<(String, String)>,
     /// Output to go back to when sharing stops.
@@ -74,6 +80,11 @@ struct PodBoostApp {
     profiler_fresh: Arc<AtomicBool>,
     last_profiler: Option<Instant>,
     last_refresh: Option<Instant>,
+    /// When the first frame was drawn. The first Bluetooth call and starting
+    /// the EQ can wait for a macOS permission prompt, so they run only once
+    /// the window is on screen (shortly after that frame).
+    first_frame_at: Option<Instant>,
+    start_eq_after_launch: bool,
     alerted: HashSet<String>,
     title: String,
     /// Last noise control mode seen/chosen per headphone. macOS only reports
@@ -81,7 +92,7 @@ struct PodBoostApp {
     known_modes: HashMap<String, ListeningMode>,
 
     outputs: Vec<OutputDevice>,
-    default_out: AudioObjectID,
+    default_out: DeviceId,
     volume: Option<f32>,
     /// Paired Bluetooth audio devices of any brand.
     peers: Vec<AudioPeer>,
@@ -118,14 +129,13 @@ struct PodBoostApp {
 impl PodBoostApp {
     fn new() -> Self {
         let mut app = Self::base(Settings::load());
+        audio::cleanup_leftovers();
         // A shared output left behind by a crash would keep the audio routed.
-        for id in coreaudio::devices_with_uid_prefix(SHARE_UID_PREFIX) {
-            coreaudio::destroy_aggregate(id);
+        for id in audio::devices_with_uid_prefix(SHARE_UID_PREFIX) {
+            audio::destroy_aggregate(id);
         }
-        app.refresh();
-        if app.settings.eq_enabled {
-            app.start_eq();
-        }
+        app.refresh_audio();
+        app.start_eq_after_launch = app.settings.eq_enabled;
         app
     }
 
@@ -163,6 +173,8 @@ impl PodBoostApp {
             profiler_fresh: Arc::default(),
             last_profiler: None,
             last_refresh: None,
+            first_frame_at: None,
+            start_eq_after_launch: false,
             alerted: HashSet::new(),
             title: String::new(),
             known_modes: HashMap::new(),
@@ -250,11 +262,15 @@ impl PodBoostApp {
             }
         }
         self.peers = bluetooth::paired_audio_devices(&profiler);
-        self.outputs = coreaudio::output_devices();
-        self.default_out = coreaudio::default_output();
-        self.volume = coreaudio::volume(self.default_out);
+        self.refresh_audio();
         self.last_refresh = Some(Instant::now());
         self.sync_share();
+    }
+
+    fn refresh_audio(&mut self) {
+        self.outputs = audio::output_devices();
+        self.default_out = audio::default_output();
+        self.volume = audio::volume(self.default_out);
     }
 
     /// Keeps the shared output in step with what Core Audio reports.
@@ -277,7 +293,7 @@ impl PodBoostApp {
             return;
         }
         if share.make_default {
-            if coreaudio::set_default_output(share.id) {
+            if audio::set_default_output(share.id) {
                 share.make_default = false;
                 self.default_out = share.id;
                 self.volume = None;
@@ -303,11 +319,11 @@ impl PodBoostApp {
         }
         let uids: Vec<String> = members.iter().map(|(u, _)| u.clone()).collect();
         let uid = format!("{SHARE_UID_PREFIX}.{}", std::process::id());
-        match coreaudio::create_multi_output("PodBoost Share", &uid, &uids) {
+        match audio::create_multi_output("PodBoost Share", &uid, &uids) {
             Ok(id) => {
                 let n = members.len();
                 self.share = Some(Share { id, members, previous: current, make_default: true });
-                self.outputs = coreaudio::output_devices();
+                self.outputs = audio::output_devices();
                 self.sync_share();
                 self.set_status(format!("Sharing audio to {n} outputs"), false);
             }
@@ -317,7 +333,7 @@ impl PodBoostApp {
 
     fn stop_share(&mut self) {
         let Some(share) = self.share.take() else { return };
-        let was_default = coreaudio::default_output() == share.id;
+        let was_default = audio::default_output() == share.id;
         if was_default {
             let back = share
                 .previous
@@ -326,13 +342,13 @@ impl PodBoostApp {
                 .find_map(|u| self.outputs.iter().find(|d| &d.uid == u && d.id != share.id))
                 .map(|d| d.id);
             if let Some(id) = back {
-                coreaudio::set_default_output(id);
+                audio::set_default_output(id);
             }
         }
-        coreaudio::destroy_aggregate(share.id);
-        self.outputs = coreaudio::output_devices().into_iter().filter(|d| d.id != share.id).collect();
-        self.default_out = coreaudio::default_output();
-        self.volume = coreaudio::volume(self.default_out);
+        audio::destroy_aggregate(share.id);
+        self.outputs = audio::output_devices().into_iter().filter(|d| d.id != share.id).collect();
+        self.default_out = audio::default_output();
+        self.volume = audio::volume(self.default_out);
     }
 
     fn check_firmware_latest(&mut self, ctx: &egui::Context) {
@@ -374,7 +390,10 @@ impl PodBoostApp {
             self.fw_watch = None;
             notify(
                 "Firmware update",
-                "No update arrived in 90 minutes. Keep the AirPods in the case, charging and near the Mac, then try again.",
+                &format!(
+                    "No update arrived in 90 minutes. Keep the AirPods in the case, charging and near the {}, then try again.",
+                    platform::COMPUTER
+                ),
             );
         }
     }
@@ -450,9 +469,9 @@ impl PodBoostApp {
         let Some(pod) = self.pods.iter().find(|p| p.name == name) else { return };
         if let Some(dev) = self.outputs.iter().find(|d| pod.matches_output(&d.name)) {
             if dev.id != self.default_out {
-                coreaudio::set_default_output(dev.id);
+                audio::set_default_output(dev.id);
                 self.default_out = dev.id;
-                self.volume = coreaudio::volume(dev.id);
+                self.volume = audio::volume(dev.id);
             }
             self.pending_switch = None;
         }
@@ -523,25 +542,27 @@ impl PodBoostApp {
     }
 }
 
-/// Same device under two names ("AirPods Pro" vs "AirPods Pro EPMA")?
+/// Same device under two names ("AirPods Pro" vs "AirPods Pro EPMA", or
+/// Windows' "Headphones (AirPods Pro)")?
 fn names_match(a: &str, b: &str) -> bool {
-    a == b || a.starts_with(b) || b.starts_with(a)
+    a == b || a.starts_with(b) || b.starts_with(a) || a.contains(&format!("({b})")) || b.contains(&format!("({a})"))
 }
 
-fn open_url(url: &str) {
-    let _ = Command::new("/usr/bin/open").arg(url).spawn();
-}
-
-fn notify(title: &str, body: &str) {
-    let script = format!("display notification {body:?} with title {title:?} sound name \"Funk\"");
-    let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).spawn();
-}
+use platform::{notify, open_url};
 
 impl eframe::App for PodBoostApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.demo {
             self.demo_logic(ctx);
             return;
+        }
+        let shown = self.first_frame_at.get_or_insert_with(Instant::now).elapsed();
+        if shown < WINDOW_SHOW_DELAY {
+            ctx.request_repaint_after(WINDOW_SHOW_DELAY - shown);
+            return;
+        }
+        if std::mem::take(&mut self.start_eq_after_launch) {
+            self.start_eq();
         }
         ctx.request_repaint_after(REFRESH_EVERY);
         self.handle_jobs();
@@ -621,13 +642,18 @@ impl eframe::App for PodBoostApp {
 impl PodBoostApp {
     /// Top strip (the title bar is transparent): dragging it moves the window.
     fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::click_and_drag());
+        // macOS draws the traffic lights over this strip; elsewhere the
+        // window has its own title bar, so the strip can be shorter.
+        let (height, y) = if cfg!(target_os = "macos") { (66.0, 44.0) } else { (52.0, 28.0) };
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
         if resp.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         let p = ui.painter();
-        p.text(pos2(rect.left() + 2.0, rect.top() + 44.0), Align2::LEFT_CENTER, "PodBoost", kit::rounded(25.0), kit::TEXT);
-        let (sub, color) = if !self.bt_on {
+        p.text(pos2(rect.left() + 2.0, rect.top() + y), Align2::LEFT_CENTER, "PodBoost", kit::rounded(25.0), kit::TEXT);
+        let (sub, color) = if self.last_refresh.is_none() {
+            ("Checking Bluetooth…".to_owned(), kit::MUTED)
+        } else if !self.bt_on {
             ("Bluetooth is off".to_owned(), kit::ORANGE)
         } else {
             match self.selected_pod().filter(|p| p.connected) {
@@ -638,17 +664,23 @@ impl PodBoostApp {
                 None => ("No headphones connected".to_owned(), kit::MUTED),
             }
         };
-        p.text(pos2(rect.right() - 2.0, rect.top() + 46.0), Align2::RIGHT_CENTER, sub, FontId::proportional(12.0), color);
+        p.text(pos2(rect.right() - 2.0, rect.top() + y + 2.0), Align2::RIGHT_CENTER, sub, FontId::proportional(12.0), color);
     }
 
     fn device_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         kit::card(ui, |ui| {
             if self.pods.is_empty() {
+                let looking = self.last_refresh.is_none();
                 ui.horizontal(|ui| {
                     kit::gradient_badge(ui, "🎧", 46.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("No AirPods paired").font(kit::rounded(17.0)));
-                        kit::muted(ui, "Pair them in System Settings › Bluetooth and they show up here.");
+                        if looking {
+                            ui.label(RichText::new("Looking for your AirPods…").font(kit::rounded(17.0)));
+                            kit::muted(ui, "If asked, allow PodBoost to use Bluetooth.");
+                        } else {
+                            ui.label(RichText::new("No AirPods paired").font(kit::rounded(17.0)));
+                            kit::muted(ui, format!("Pair them in {} and they show up here.", platform::BLUETOOTH_SETTINGS_NAME));
+                        }
                     });
                 });
                 return;
@@ -730,7 +762,7 @@ impl PodBoostApp {
                 .filter(|m| *m != ListeningMode::Adaptive || pod.supports_adaptive)
                 .map(|m| (m, m.label()))
                 .collect();
-            let enabled = pod.connected && pod.supports_anc;
+            let enabled = pod.connected && pod.supports_anc && bluetooth::NOISE_CONTROL;
             if let Some(mode) = kit::segmented(ui, "noise", &options, pod.mode, enabled, kit::ACCENT) {
                 match bluetooth::set_listening_mode(&pod.address, mode) {
                     Ok(()) => {
@@ -743,7 +775,9 @@ impl PodBoostApp {
                     Err(e) => self.set_status(e, true),
                 }
             }
-            if !pod.connected {
+            if !bluetooth::NOISE_CONTROL {
+                kit::muted(ui, "Windows doesn't let apps change the noise control mode. Press and hold the stem to switch.");
+            } else if !pod.connected {
                 kit::muted(ui, "Connect your headphones to change the mode.");
             } else if !pod.supports_anc {
                 kit::muted(ui, "This model doesn't support noise cancellation.");
@@ -787,10 +821,10 @@ impl PodBoostApp {
                 self.set_status("Stopped sharing", false);
             }
             if let Some(id) = chosen
-                && coreaudio::set_default_output(id)
+                && audio::set_default_output(id)
             {
                 self.default_out = id;
-                self.volume = coreaudio::volume(id);
+                self.volume = audio::volume(id);
             }
 
             ui.add_space(4.0);
@@ -800,7 +834,7 @@ impl PodBoostApp {
                         ui.label(RichText::new("🔈").color(kit::MUTED));
                         let w = ui.available_width() - 78.0;
                         if kit::hslider(ui, &mut v, 0.0..=1.0, w, 0.01).changed() {
-                            coreaudio::set_volume(self.default_out, v);
+                            audio::set_volume(self.default_out, v);
                             self.volume = Some(v);
                         }
                         ui.label(RichText::new("🔊").color(kit::MUTED));
@@ -889,7 +923,7 @@ impl PodBoostApp {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     kit::section_label(ui, "Equalizer & Boost");
-                    kit::muted(ui, "Applies to all audio on your Mac");
+                    kit::muted(ui, eq::SCOPE_NOTE);
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::toggle(ui, &mut on).changed() {
@@ -954,7 +988,7 @@ impl PodBoostApp {
                     RichText::new(format!("+{:.1} dB", self.settings.boost)).font(kit::rounded(12.5)).color(kit::MUTED),
                 );
             });
-            kit::muted(ui, "Double-click a band to reset it. A limiter prevents distortion when boosting.");
+            kit::muted(ui, eq::FOOTNOTE);
         });
         if changed {
             self.eq_params.set(&self.settings.gains, self.settings.boost);
@@ -978,15 +1012,19 @@ impl PodBoostApp {
                 kit::muted(ui, "Listen together on two or more headphones: AirPods, Beats or any brand");
             });
 
+            if !audio::CAN_SHARE {
+                kit::muted(ui, "This system can't play to several outputs at once.");
+                return;
+            }
             if let Some(share) = self.share.clone() {
                 kit::status_pill(ui, &format!("Sharing to {} outputs", share.members.len()), SHARE_COLOR);
                 for (uid, name) in &share.members {
                     match self.outputs.iter().find(|d| &d.uid == uid).cloned() {
-                        Some(d) => kit::device_row(ui, &d.name, d.kind(), |ui| match coreaudio::volume(d.id) {
+                        Some(d) => kit::device_row(ui, &d.name, d.kind(), |ui| match audio::volume(d.id) {
                             Some(mut v) => {
                                 ui.label(RichText::new(format!("{:.0}%", v * 100.0)).font(kit::rounded(12.0)).color(kit::MUTED));
                                 if kit::hslider(ui, &mut v, 0.0..=1.0, 110.0, 0.01).changed() {
-                                    coreaudio::set_volume(d.id, v);
+                                    audio::set_volume(d.id, v);
                                 }
                             }
                             None => kit::muted(ui, "No volume control"),
@@ -994,7 +1032,7 @@ impl PodBoostApp {
                         None => kit::device_row(ui, name, "Disconnected", |_| {}),
                     }
                 }
-                kit::muted(ui, "The volume keys don't control a shared output: use these sliders.");
+                kit::muted(ui, audio::SHARE_VOLUME_NOTE);
                 if kit::pill_button(ui, "Stop sharing", false).clicked() {
                     stop = true;
                 }
@@ -1005,7 +1043,7 @@ impl PodBoostApp {
                 .outputs
                 .iter()
                 .filter(|d| {
-                    !d.uid.is_empty() && d.transport != coreaudio::TRANSPORT_AGGREGATE && !d.uid.starts_with(SHARE_UID_PREFIX)
+                    !d.uid.is_empty() && d.transport != audio::Transport::Aggregate && !d.uid.starts_with(SHARE_UID_PREFIX)
                 })
                 .cloned()
                 .collect();
@@ -1050,7 +1088,7 @@ impl PodBoostApp {
             ui.horizontal_wrapped(|ui| {
                 kit::muted(ui, "New headphones? Pair them first.");
                 if kit::link(ui, "Open Bluetooth Settings").clicked() {
-                    open_url(BLUETOOTH_SETTINGS_URL);
+                    platform::open_bluetooth_settings();
                 }
             });
         });
@@ -1109,7 +1147,8 @@ impl PodBoostApp {
                 });
             });
 
-            let installed = pod.firmware.clone().unwrap_or_else(|| "Unknown".into());
+            let unknown = if cfg!(target_os = "macos") { "Unknown" } else { "Shown on Apple devices only" };
+            let installed = pod.firmware.clone().unwrap_or_else(|| unknown.into());
             kit::info_row(ui, "Installed", &installed, kit::TEXT);
             if let Some(case) = pod.case_firmware.as_ref().filter(|c| Some(*c) != pod.firmware.as_ref()) {
                 kit::info_row(ui, "Charging case", case, kit::TEXT);
@@ -1138,12 +1177,26 @@ impl PodBoostApp {
                 if kit::link(ui, "What's new").clicked() {
                     open_url(firmware::APPLE_FIRMWARE_URL);
                 }
+                if !cfg!(target_os = "macos") {
+                    return;
+                }
                 let label = if self.fw_assistant { "Hide update assistant" } else { "Update assistant" };
                 if kit::link(ui, label).clicked() {
                     self.fw_assistant = !self.fw_assistant;
                 }
             });
 
+            if !cfg!(target_os = "macos") {
+                kit::muted(
+                    ui,
+                    format!(
+                        "AirPods firmware installs only from an iPhone, iPad or Mac they are paired with. \
+                         PodBoost shows Apple's latest version so you know when it's time; this {} can't install it.",
+                        platform::COMPUTER
+                    ),
+                );
+                return;
+            }
             let show = self.fw_assistant || status == firmware::Status::UpdateAvailable || self.fw_watch.is_some();
             if !show {
                 return;
@@ -1208,7 +1261,7 @@ impl PodBoostApp {
                 ui.horizontal_wrapped(|ui| {
                     kit::muted(ui, "Nothing after an hour? Reset the AirPods and try again.");
                     if kit::link(ui, "Bluetooth Settings").clicked() {
-                        open_url(BLUETOOTH_SETTINGS_URL);
+                        platform::open_bluetooth_settings();
                     }
                 });
             });
@@ -1222,6 +1275,7 @@ impl PodBoostApp {
                     address: pod.address.clone(),
                     from: pod.firmware.clone(),
                     started: Instant::now(),
+                    #[cfg(target_os = "macos")]
                     _awake: firmware::KeepAwake::start(),
                 });
                 self.set_status("Watching for the firmware update", false);
@@ -1301,10 +1355,10 @@ fn probe() {
     for p in bluetooth::list_pods(&profiler) {
         println!("{p:#?}");
     }
-    let def = coreaudio::default_output();
-    for d in coreaudio::output_devices() {
+    let def = audio::default_output();
+    for d in audio::output_devices() {
         let mark = if d.id == def { "*" } else { " " };
-        println!("{mark} output {:>3}: {} (volume {:?})", d.id, d.name, coreaudio::volume(d.id));
+        println!("{mark} output {:>3}: {} (volume {:?})", d.id, d.name, audio::volume(d.id));
     }
 }
 
@@ -1331,9 +1385,9 @@ fn firmware_test() {
 /// `--share-test`: builds a shared output from the first two outputs, checks
 /// that it shows up, then removes it (the default output is not touched).
 fn share_test() {
-    let outs: Vec<_> = coreaudio::output_devices()
+    let outs: Vec<_> = audio::output_devices()
         .into_iter()
-        .filter(|d| !d.uid.is_empty() && d.transport != coreaudio::TRANSPORT_AGGREGATE)
+        .filter(|d| !d.uid.is_empty() && d.transport != audio::Transport::Aggregate)
         .collect();
     for d in &outs {
         println!("  {} · {} · {}", d.name, d.kind(), d.uid);
@@ -1343,14 +1397,14 @@ fn share_test() {
         return;
     }
     let uids = vec![outs[0].uid.clone(), outs[1].uid.clone()];
-    match coreaudio::create_multi_output("PodBoost Share Test", "app.podboost.share.test", &uids) {
+    match audio::create_multi_output("PodBoost Share Test", "app.podboost.share.test", &uids) {
         Ok(id) => {
             std::thread::sleep(Duration::from_millis(300));
-            let listed = coreaudio::output_devices().into_iter().find(|d| d.id == id);
+            let listed = audio::output_devices().into_iter().find(|d| d.id == id);
             println!("Created shared output {id}: {listed:?}");
-            coreaudio::destroy_aggregate(id);
+            audio::destroy_aggregate(id);
             std::thread::sleep(Duration::from_millis(500));
-            let gone = coreaudio::devices_with_uid_prefix("app.podboost.share.test").is_empty();
+            let gone = audio::devices_with_uid_prefix("app.podboost.share.test").is_empty();
             println!("Removed: {gone}");
         }
         Err(e) => println!("Share failed: {e}"),
@@ -1358,13 +1412,16 @@ fn share_test() {
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().len() > 1 {
+        platform::attach_console();
+    }
     if std::env::args().any(|a| a == "--eq-test") {
         let params = Arc::new(EqParams::new());
         match EqEngine::start(params) {
             Ok(engine) => {
                 std::thread::sleep(Duration::from_secs(4));
-                let frames = eq::TAP_FRAMES.load(Ordering::Relaxed);
-                println!("EQ running on output {}; frames captured in 4 s: {frames}", engine.output_device);
+                let frames = eq::FRAMES.load(Ordering::Relaxed);
+                println!("EQ running on output {}; frames processed in 4 s: {frames}", engine.output_device);
             }
             Err(e) => println!("EQ failed: {e}"),
         }
@@ -1408,6 +1465,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PodBoost")
+            // Linux: matches the .desktop file, so the dock shows the right icon.
+            .with_app_id("io.github._1985epma.PodBoost")
             .with_inner_size([440.0, 880.0])
             .with_min_inner_size([420.0, 520.0])
             .with_fullsize_content_view(true)

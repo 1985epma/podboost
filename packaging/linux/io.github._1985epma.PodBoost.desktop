@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=PodBoost
+GenericName=AirPods Companion
+Comment=AirPods companion with battery, noise control, EQ and audio sharing
+Exec=podboost
+Icon=io.github._1985epma.PodBoost
+Terminal=false
+Categories=AudioVideo;Audio;Settings;
+Keywords=airpods;bluetooth;headphones;equalizer;battery;
+StartupNotify=true
+StartupWMClass=io.github._1985epma.PodBoost

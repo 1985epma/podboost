@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>PodBoost</string>
+  <key>CFBundleDisplayName</key><string>PodBoost</string>
+  <key>CFBundleIdentifier</key><string>app.podboost.PodBoost</string>
+  <key>CFBundleExecutable</key><string>PodBoost</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>14.2</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSBluetoothAlwaysUsageDescription</key>
+  <string>PodBoost uses Bluetooth to read your AirPods' battery, connect them and change their noise control mode.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>PodBoost captures your Mac's audio to apply the equalizer and volume boost.</string>
+</dict>
+</plist>

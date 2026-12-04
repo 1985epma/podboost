@@ -1,0 +1,13 @@
+[package]
+name = "podboost"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+core-foundation = "0.10.1"
+cpal = "0.18.2"
+eframe = "0.38.0"
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+ringbuf = "0.6.0"
+serde_json = "1.0.154"
